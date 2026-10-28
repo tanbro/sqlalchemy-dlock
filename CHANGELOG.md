@@ -1,5 +1,44 @@
 # CHANGELOG
 
+## Unreleased
+
+- 💔 **Breaking Changes:**
+  - **Base lock constructors no longer take `actual_key`:**
+    `BaseSadLock.__init__` / `BaseAsyncSadLock.__init__` now take the user's `key` as the second positional
+    argument plus an optional keyword-only `convert`, and convert once during construction
+    - Affects code that subclasses the base classes directly; code going through
+      `create_sadlock()` / `create_async_sadlock()` is unchanged
+    - All other constructor arguments are now keyword-only
+  - **Removed `AbstractLockMixin` and the per-database `*SadLockMixin` classes:**
+    They formed a diamond with the base classes, and their abstract `__init__` / `get_actual_key`
+    contract was never enforced by type checkers nor implemented by the base classes
+    - Migration: `lock.get_actual_key()` → `lock.actual_key`
+  - **Default key converters moved to module level:** each backend module now exposes `convert_key`
+    (pure conversion) plus its validator (`validate_key`, or `ensure_int64` / `ensure_valid_id`)
+    instead of a mixin classmethod; `sqlalchemy_dlock.lock.base.wrap_convert` applies a validator to
+    a caller-supplied `convert` too
+
+- 🆕 **New Features:**
+  - **Restored the `key` property** on `BaseSadLock` / `BaseAsyncSadLock`: the user-supplied key is
+    available next to `actual_key` again (it was removed in v0.9.0 when the bases only received the
+    converted value; now the bases hold both)
+  - **Added the `convert` property** on `BaseSadLock` / `BaseAsyncSadLock`: reports the effective converter,
+    i.e. the caller's `convert` (wrapped with the backend's validation) or the class's default
+  - **Added the `default_convert` classmethod** on `BaseSadLock` / `BaseAsyncSadLock`: the fallback used when
+    `convert` is omitted, so an implementation can provide its default converter without writing `__init__`.
+    Each backend overrides it; a subclass that provides neither raises `NotImplementedError` at construction
+  - Added the `KeyConverterT` alias in `sqlalchemy_dlock.typing`
+
+- 🏗️ **Refactor:**
+  - Concrete lock classes now inherit exactly one base (`BaseSadLock` or `BaseAsyncSadLock`) and
+    delegate through a single `super().__init__()` call
+  - Key conversion and validation stay at construction time, so `TypeError` / `ValueError` /
+    `OverflowError` keep surfacing from `create_sadlock()` before any SQL runs
+  - `BaseSadLock` and `BaseAsyncSadLock` now inherit `ABC` explicitly, which is what makes the
+    `threading.local` based constructors pass strict Liskov checks
+  - Oracle lock modes are resolved through a module-level `LOCK_MODES` mapping instead of
+    `getattr(self, f"{mode}_MODE")`
+
 ## v0.9.0
 
 > 📅 **Date** 2026-09-17

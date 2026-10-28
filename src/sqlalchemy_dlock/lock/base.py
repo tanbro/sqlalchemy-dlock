@@ -9,30 +9,26 @@ if sys.version_info >= (3, 11):  # pragma: no cover
 else:  # pragma: no cover
     from typing_extensions import Self
 
-if sys.version_info < (3, 12):  # pragma: no cover
-    from typing_extensions import override
-else:  # pragma: no cover
-    from typing import override
+from ..typing import ActualKeyTV, AsyncConnectionOrSessionT, ConnectionOrSessionT, KeyConverterT, KeyTV
 
-from ..typing import AsyncConnectionOrSessionT, ConnectionOrSessionT
-
-KeyTV = TypeVar("KeyTV")
-ActualKeyTV = TypeVar("ActualKeyTV")
 ConnectionTV = TypeVar("ConnectionTV", bound=ConnectionOrSessionT)
 AsyncConnectionTV = TypeVar("AsyncConnectionTV", bound=AsyncConnectionOrSessionT)
 
 
-class AbstractLockMixin(ABC, Generic[KeyTV, ActualKeyTV]):
-    @abstractmethod
-    def __init__(self, *, key: KeyTV, convert: Callable[[KeyTV], ActualKeyTV] | None = None, **kwargs):
-        pass
+def wrap_convert(
+    convert: KeyConverterT[KeyTV, ActualKeyTV] | None,
+    validate: Callable[[ActualKeyTV], ActualKeyTV],
+) -> KeyConverterT[KeyTV, ActualKeyTV] | None:
+    """Wrap a caller-supplied converter so the backend's validation covers its result too
 
-    @abstractmethod
-    def get_actual_key(self) -> ActualKeyTV:
-        pass
+    :data:`None` is passed through untouched, leaving :meth:`.BaseSadLock.default_convert` in charge.
+    """
+    if convert is None:
+        return None
+    return lambda key: validate(convert(key))
 
 
-class BaseSadLock(AbstractLockMixin[KeyTV, ActualKeyTV], local, Generic[KeyTV, ConnectionTV, ActualKeyTV]):
+class BaseSadLock(ABC, local, Generic[KeyTV, ConnectionTV, ActualKeyTV]):
     """Base class of database lock implementation
 
     Note:
@@ -60,9 +56,15 @@ class BaseSadLock(AbstractLockMixin[KeyTV, ActualKeyTV], local, Generic[KeyTV, C
         A :exc:`TimeoutError` will be thrown if acquire timeout in :keyword:`with` statement.
     """
 
-    @override
     def __init__(
-        self, connection_or_session: ConnectionTV, actual_key: ActualKeyTV, /, contextual_timeout: float | None = None, **kwargs
+        self,
+        connection_or_session: ConnectionTV,
+        /,
+        key: KeyTV,
+        *,
+        contextual_timeout: float | None = None,
+        convert: KeyConverterT[KeyTV, ActualKeyTV] | None = None,
+        **kwargs,
     ):
         """
         Args:
@@ -91,11 +93,27 @@ class BaseSadLock(AbstractLockMixin[KeyTV, ActualKeyTV], local, Generic[KeyTV, C
 
                 Note:
                     The default value of `timeout` is still :data:`None`, when invoking :meth:`.acquire`
+
+            convert: Function converting ``key`` to :attr:`.actual_key`.
+
+                When omitted, :meth:`.default_convert` of the concrete class is used.
+                The conversion happens once, here during construction.
         """
         self._acquired = False
         self._connection_or_session = connection_or_session
-        self._actual_key = actual_key
+        self._key = key
+        self._convert = self.default_convert if convert is None else convert
+        self._actual_key = self._convert(key)
         self._contextual_timeout = contextual_timeout
+
+    @classmethod
+    def default_convert(cls, key: KeyTV) -> ActualKeyTV:
+        """The default key converter of the concrete lock class
+
+        Concrete implementations override it with whatever suits the backend (a module-level function,
+        an inline body, ...), or resolve ``convert`` themselves in :meth:`.__init__`.
+        """
+        raise NotImplementedError
 
     @final
     def __enter__(self) -> Self:
@@ -129,11 +147,29 @@ class BaseSadLock(AbstractLockMixin[KeyTV, ActualKeyTV], local, Generic[KeyTV, C
 
     @final
     @property
+    def key(self) -> KeyTV:
+        """The key given by the user
+
+        It returns ``key`` parameter of the class's constructor.
+        """
+        return self._key
+
+    @final
+    @property
+    def convert(self) -> KeyConverterT[KeyTV, ActualKeyTV]:
+        """The effective function converting :attr:`.key` to :attr:`.actual_key`
+
+        Concrete implementations resolve the caller's ``convert`` argument (or their own default
+        converter) and pass the effective callable to the base constructor.
+        """
+        return self._convert
+
+    @property
     def actual_key(self) -> ActualKeyTV:
         """The backend-specific key used by the database lock function.
 
-        The value may differ from the key passed to the concrete lock constructor
-        after applying its default or custom converter.
+        It is :attr:`.convert` applied to :attr:`.key`, computed once during construction,
+        and may therefore differ from ``key``.
         """
         return self._actual_key
 
@@ -240,22 +276,33 @@ class BaseSadLock(AbstractLockMixin[KeyTV, ActualKeyTV], local, Generic[KeyTV, C
             self.release(*args, **kwargs)
 
 
-class BaseAsyncSadLock(AbstractLockMixin[KeyTV, ActualKeyTV], local, Generic[KeyTV, AsyncConnectionTV, ActualKeyTV]):
+class BaseAsyncSadLock(ABC, local, Generic[KeyTV, AsyncConnectionTV, ActualKeyTV]):
     """Async version of :class:`.BaseSadLock`"""
 
-    @override
     def __init__(
         self,
         connection_or_session: AsyncConnectionTV,
-        actual_key: ActualKeyTV,
         /,
+        key: KeyTV,
+        *,
         contextual_timeout: float | None = None,
+        convert: KeyConverterT[KeyTV, ActualKeyTV] | None = None,
         **kwargs,
     ):
         self._acquired = False
         self._connection_or_session = connection_or_session
-        self._actual_key = actual_key
+        self._key = key
+        self._convert = self.default_convert if convert is None else convert
+        self._actual_key = self._convert(key)
         self._contextual_timeout = contextual_timeout
+
+    @classmethod
+    def default_convert(cls, key: KeyTV) -> ActualKeyTV:
+        """The default key converter of the concrete async lock class
+
+        See :meth:`.BaseSadLock.default_convert`.
+        """
+        raise NotImplementedError
 
     @final
     async def __aenter__(self) -> Self:
@@ -285,6 +332,17 @@ class BaseAsyncSadLock(AbstractLockMixin[KeyTV, ActualKeyTV], local, Generic[Key
         return self._connection_or_session
 
     @final
+    @property
+    def key(self) -> KeyTV:
+        """The key given by the user"""
+        return self._key
+
+    @final
+    @property
+    def convert(self) -> KeyConverterT[KeyTV, ActualKeyTV]:
+        """The effective function converting :attr:`.key` to :attr:`.actual_key`"""
+        return self._convert
+
     @property
     def actual_key(self) -> ActualKeyTV:
         """The backend-specific key used by the database lock function."""

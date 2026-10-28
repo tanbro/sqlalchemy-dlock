@@ -63,6 +63,12 @@ pre-commit run --all-files
 2. Look up lock class in [registry.py](src/sqlalchemy_dlock/registry.py) (`REGISTRY` for sync, `ASYNCIO_REGISTRY` for async)
 3. Instantiate database-specific lock implementation
 
+**Inheritance:**
+- Concrete locks inherit exactly one base: `BaseSadLock` (sync) or `BaseAsyncSadLock` (async) - there are no per-database mix-ins.
+- Each backend module keeps two module-level functions: `convert_key` (pure key→backend type conversion) and a validator (`validate_key` for MySQL/MSSQL, `ensure_int64` for PostgreSQL, `ensure_valid_id` for Oracle). The concrete `default_convert` classmethod returns `validator(convert_key(key))`; a caller-supplied `convert` goes through `base.wrap_convert(convert, validator)` so the same validation covers its result.
+- `BaseSadLock.__init__` / `BaseAsyncSadLock.__init__` are `(connection_or_session, /, key, *, contextual_timeout=None, convert=None, **kwargs)`: the connection is positional-only, `key` may be positional or named, everything else is keyword-only. When `convert` is omitted they fall back to `type(self).default_convert`, apply it once, and store the effective callable. A subclass that provides neither raises `NotImplementedError` at construction - that is the only guard, there is no extra validation layer.
+- The bases expose `key`, `convert` (the effective converter) and `actual_key` as typed properties. Conversion is never lazy and never re-run per access.
+
 **Key Directories:**
 - [lock/](src/sqlalchemy_dlock/lock/) - Database-specific lock implementations
   - [base.py](src/sqlalchemy_dlock/lock/base.py) - `BaseSadLock` (sync), `BaseAsyncSadLock` (async)
@@ -84,6 +90,8 @@ pre-commit run --all-files
 - **Thread-local locks:** `BaseSadLock` extends `threading.local` - lock objects CANNOT be safely passed between threads. Each thread must create its own lock instance.
 - **MySQL re-entrant behavior:** MySQL allows acquiring the same named lock multiple times on the same connection. This is NOT true mutual exclusion.
 - **Lock lifetime:** Locks are tied to database connections. Closing a connection releases all associated locks.
+- **Bases must inherit `ABC` before `threading.local`:** otherwise type checkers compare `__init__` against `object.__init__` and report a Liskov violation (`unexpected extra parameter connection_or_session`). The removed `AbstractLockMixin` used to provide that signature.
+- **Do not make key conversion lazy:** MySQL/MSSQL length limits, PostgreSQL int64 range and the Oracle id clamp are asserted during construction, and `tests/test_key_convert.py` asserts the exception type raised by `create_sadlock()`. PostgreSQL also pre-builds its advisory statements from `actual_key`.
 
 ### Database-Specific
 - **Key hashing:** PostgreSQL and Oracle convert string keys to 64-bit integers via BLAKE2b hash.

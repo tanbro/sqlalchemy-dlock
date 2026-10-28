@@ -1,5 +1,4 @@
 import sys
-from collections.abc import Callable
 
 if sys.version_info < (3, 12):  # pragma: no cover
     from typing_extensions import override
@@ -8,73 +7,48 @@ else:  # pragma: no cover
 
 from ..exceptions import SqlAlchemyDLockDatabaseError
 from ..statement.mysql import LOCK, UNLOCK
-from ..typing import AsyncConnectionOrSessionT, ConnectionOrSessionT
-from .base import AbstractLockMixin, BaseAsyncSadLock, BaseSadLock
+from ..typing import AsyncConnectionOrSessionT, ConnectionOrSessionT, KeyConverterT
+from .base import BaseAsyncSadLock, BaseSadLock, wrap_convert
 
 MYSQL_LOCK_NAME_MAX_LENGTH = 64
 
 ConvertibleKT = bytes | bytearray | memoryview | str | int | float
 
 
-class MysqlSadLockMixin(AbstractLockMixin[ConvertibleKT, str]):
-    """A Mix-in class for MySQL named lock"""
+def convert_key(k: ConvertibleKT) -> str:
+    """The default key converter for MySQL named lock
 
-    @override
-    def __init__(self, *, key: ConvertibleKT, convert: Callable[[ConvertibleKT], str] | None = None, **kwargs):
-        """
-        Args:
-            key: MySQL named lock requires the key given by string.
+    Only the type conversion; :func:`.validate_key` enforces MySQL's lock-name rules.
 
-                If ``key`` is not a :class:`str`:
-
-                - When :class:`bytes` or alike, the constructor tries to decode it with default encoding::
-
-                    key = key.decode()
-
-                - Otherwise the constructor force convert it to :class:`str`::
-
-                    key = str(key)
-
-                - Or you can specify a ``convert`` function to that argument
-
-            convert: Custom function to covert ``key`` to required data type.
-
-                Example:
-                    ::
-
-                        def convert(value) -> str:
-                            # get a string key by `value`
-                            return the_string_covert_from_value
-        """
-        if convert:
-            self._actual_key = convert(key)
-        else:
-            self._actual_key = self.convert(key)
-        if not isinstance(self._actual_key, str):
-            raise TypeError("MySQL named lock requires the key given by string")
-        if len(self._actual_key) > MYSQL_LOCK_NAME_MAX_LENGTH:
-            raise ValueError(f"MySQL enforces a maximum length on lock names of {MYSQL_LOCK_NAME_MAX_LENGTH} characters.")
-
-    @override
-    def get_actual_key(self) -> str:
-        """The actual key used in MySQL named lock"""
-        return self._actual_key
-
-    @classmethod
-    def convert(cls, k: ConvertibleKT) -> str:
-        """The default key converter for MySQL named lock"""
-        if isinstance(k, str):
-            return k
-        if isinstance(k, (int, float)):
-            return str(k)
-        if isinstance(k, (bytes, bytearray)):
-            return k.decode()
-        if isinstance(k, memoryview):
-            return k.tobytes().decode()
-        raise TypeError(type(k).__name__)
+    Raises:
+        TypeError: if the type is not supported
+    """
+    if isinstance(k, str):
+        return k
+    if isinstance(k, (int, float)):
+        return str(k)
+    if isinstance(k, (bytes, bytearray)):
+        return k.decode()
+    if isinstance(k, memoryview):
+        return k.tobytes().decode()
+    raise TypeError(type(k).__name__)
 
 
-class MysqlSadLock(MysqlSadLockMixin, BaseSadLock[ConvertibleKT, ConnectionOrSessionT, str]):
+def validate_key(actual_key: str) -> str:
+    """Enforce MySQL's lock-name rules on a converted key
+
+    Raises:
+        TypeError: if the value is not a :class:`str`
+        ValueError: if it exceeds ``MYSQL_LOCK_NAME_MAX_LENGTH`` characters
+    """
+    if not isinstance(actual_key, str):
+        raise TypeError("MySQL named lock requires the key given by string")
+    if len(actual_key) > MYSQL_LOCK_NAME_MAX_LENGTH:
+        raise ValueError(f"MySQL enforces a maximum length on lock names of {MYSQL_LOCK_NAME_MAX_LENGTH} characters.")
+    return actual_key
+
+
+class MysqlSadLock(BaseSadLock[ConvertibleKT, ConnectionOrSessionT, str]):
     """A distributed lock implemented by MySQL named-lock
 
     See Also:
@@ -86,16 +60,58 @@ class MysqlSadLock(MysqlSadLockMixin, BaseSadLock[ConvertibleKT, ConnectionOrSes
         When perform multiple :meth:`.acquire` for a key on the **same** SQLAlchemy connection, latter :meth:`.acquire` will success immediately no wait and never block, it causes cascade lock instead!
     """
 
-    @override
-    def __init__(self, connection_or_session: ConnectionOrSessionT, key: ConvertibleKT, **kwargs):
+    def __init__(
+        self,
+        connection_or_session: ConnectionOrSessionT,
+        /,
+        key: ConvertibleKT,
+        *,
+        contextual_timeout: float | None = None,
+        convert: KeyConverterT[ConvertibleKT, str] | None = None,
+        **kwargs,
+    ):
         """
         Args:
             connection_or_session: :attr:`.BaseSadLock.connection_or_session`
-            key: Value converted to :attr:`.BaseSadLock.actual_key`
-            **kwargs: other named parameters pass to :class:`.BaseSadLock` and :class:`.MysqlSadLockMixin`
+            key: MySQL named lock requires the key given by string.
+
+                If ``key`` is not a :class:`str`:
+
+                - When :class:`bytes` or alike, it is decoded with default encoding::
+
+                    key = key.decode()
+
+                - Otherwise it is force converted to :class:`str`::
+
+                    key = str(key)
+
+                - Or you can specify a ``convert`` function to that argument
+
+            contextual_timeout: Timeout(seconds) for Context Managers, see :class:`.BaseSadLock`
+
+            convert: Custom function to covert ``key`` to required data type.
+
+                Example:
+                    ::
+
+                        def convert(value) -> str:
+                            # get a string key by `value`
+                            return the_string_covert_from_value
+
+            **kwargs: other named parameters pass to :class:`.BaseSadLock`
         """
-        MysqlSadLockMixin.__init__(self, key=key, **kwargs)
-        BaseSadLock.__init__(self, connection_or_session, self.get_actual_key(), **kwargs)
+        super().__init__(
+            connection_or_session,
+            key,
+            contextual_timeout=contextual_timeout,
+            convert=wrap_convert(convert, validate_key),
+            **kwargs,
+        )
+
+    @classmethod
+    def default_convert(cls, key: ConvertibleKT) -> str:
+        """Convert the key with MySQL's default converter and enforce its lock-name rules"""
+        return validate_key(convert_key(key))
 
     @override
     def do_acquire(self, block: bool = True, timeout: float | None = None, *args, **kwargs) -> bool:
@@ -139,13 +155,39 @@ class MysqlSadLock(MysqlSadLockMixin, BaseSadLock[ConvertibleKT, ConnectionOrSes
             raise SqlAlchemyDLockDatabaseError(f"RELEASE_LOCK({self.actual_key!r}) returns {ret_val}")
 
 
-class MysqlAsyncSadLock(MysqlSadLockMixin, BaseAsyncSadLock[ConvertibleKT, AsyncConnectionOrSessionT, str]):
-    """Async IO version of :class:`MysqlSadLock`"""
+class MysqlAsyncSadLock(BaseAsyncSadLock[ConvertibleKT, AsyncConnectionOrSessionT, str]):
+    """Async IO version of :class:`.MysqlSadLock`"""
 
-    @override
-    def __init__(self, connection_or_session: AsyncConnectionOrSessionT, key: ConvertibleKT, **kwargs):
-        MysqlSadLockMixin.__init__(self, key=key, **kwargs)
-        BaseAsyncSadLock.__init__(self, connection_or_session, self.get_actual_key(), **kwargs)
+    def __init__(
+        self,
+        connection_or_session: AsyncConnectionOrSessionT,
+        /,
+        key: ConvertibleKT,
+        *,
+        contextual_timeout: float | None = None,
+        convert: KeyConverterT[ConvertibleKT, str] | None = None,
+        **kwargs,
+    ):
+        """
+        Args:
+            connection_or_session: :attr:`.BaseAsyncSadLock.connection_or_session`
+            key: see :class:`.MysqlSadLock`
+            contextual_timeout: Timeout(seconds) for Context Managers, see :class:`.BaseAsyncSadLock`
+            convert: see :class:`.MysqlSadLock`
+            **kwargs: other named parameters pass to :class:`.BaseAsyncSadLock`
+        """
+        super().__init__(
+            connection_or_session,
+            key,
+            contextual_timeout=contextual_timeout,
+            convert=wrap_convert(convert, validate_key),
+            **kwargs,
+        )
+
+    @classmethod
+    def default_convert(cls, key: ConvertibleKT) -> str:
+        """Convert the key with MySQL's default converter and enforce its lock-name rules"""
+        return validate_key(convert_key(key))
 
     @override
     async def do_acquire(self, block: bool = True, timeout: float | None = None, *args, **kwargs) -> bool:
